@@ -1,0 +1,216 @@
+v1.2.0
+------
+Side-by-side (left/right) split-screen for ultrawide monitors, two-gamepad input
+routing, and a HUD scale correction. Everything below is relative to v1.0.2.
+
+Verified on the Steam build at 3440x1440 with two players in a live mission:
+both viewports render, both players play, and each half gets a complete HUD.
+
+
+SIDE-BY-SIDE SPLIT
+
+ - New setting bVerticalSplitscreen (default true) selects a left/right split
+   instead of the stock top/bottom one. On 3440x1440 that gives each player
+   1720x1440 (about 1.2:1) rather than 3440x720 (about 4.8:1, a letterbox slit).
+ - Implemented through UGameMapsSettings::TwoPlayerSplitscreenLayout, the same
+   config object v1.0.2 already wrote bUseSplitscreen to. Pure UE reflection, no
+   AOB signature involved, so it does not depend on the executable's layout.
+   The property is a TEnumAsByte in UE 5.5 and is written as its numeric value.
+ - Note the engine's enum names the DIVIDER, not the stacking: the value that
+   produces a left/right arrangement is the one UE calls "Vertical".
+ - RefreshSplitscreenLayout() forces the engine to rebuild its viewport
+   rectangles by toggling SetForceDisableSplitscreen on and straight back off.
+   Without it, changing the layout while two LocalPlayers already exist does not
+   reliably reflow the live split.
+ - Ctrl+O toggles orientation at runtime.
+
+
+TWO GAMEPADS, ONE PER PLAYER
+
+ - New setting bUseTwoGamepads (default true) drives
+   UGameMapsSettings::bOffsetPlayerGamepadIds, which is set to its inverse: with
+   two pads there must be no offset, so pad 0 reaches player 1 and pad 1 reaches
+   player 2. Set it to false for the original keyboard+mouse plus one pad setup.
+ - Confirmed working: the HUD shows a keyboard prompt for player 1 and a gamepad
+   bumper prompt for player 2 independently, so per-player input attribution is
+   correct rather than both players sharing one device.
+ - Worth knowing for a PlayStation pad: on Steam it needs no extra software,
+   because Steam Input presents it to the game as an XInput device and it
+   occupies a real XInput slot. Outside Steam it arrives as raw HID, never fills
+   a slot, and collapses onto player 1 no matter how this setting is configured.
+   That was measured directly: with an Xbox pad and a DualSense both connected,
+   XInput reported slot 0 occupied and slots 1-3 empty.
+
+
+HUD SCALE - THE FIX FOR THE MISPLACED RETICLE
+
+ - New setting HudScale, applied through UUserInterfaceSettings::ApplicationScale
+   and re-applied on every HUD rebuild, so nothing has to be pressed at launch.
+   Ctrl+K cycles the candidates {1.0, 1.5, 1.333, 2.0, 0.75}.
+ - The problem: with the split working, both players' HUDs were laid out wrongly.
+   Reticles sat off-centre in their viewport, pulled toward the middle of the
+   screen and downward; player 1 lost its motion tracker entirely; and the
+   objective text sat at different heights in each half.
+ - The cause, found by logging UMG's DPI scale: it reported 0.6667 on a 3440x1440
+   viewport. UMG derives that from shortest-side / 1080, and 720/1080 is exactly
+   0.6667 - so the HUD was being scaled for a 3440x720 viewport, the height of a
+   STACKED split half, not the 1720x1440 side-by-side viewport actually on
+   screen. ApplicationScale multiplies that DPI scale, so it can cancel the
+   error: 1/0.6667 = 1.5.
+ - At 1.5 every element returns to its correct corner and both halves become
+   symmetric, which is what confirmed the diagnosis. Lower values shrink the HUD
+   from there.
+ - NOT SETTLED: the final HudScale value. 1.5 is the computed value and is known
+   to place correctly but reads as oversized on a half-width viewport. The file
+   currently ships 0.75, which has not been confirmed - see UNRESOLVED below.
+
+
+DIAGNOSTICS
+
+ - Ctrl+P logs HUD geometry: viewport size, UMG DPI scale, per-player screen
+   widget geometry, and the UI manager's PlayerHaloUILayouts. This is what found
+   the DPI scale problem, and it is the tool for anything HUD-shaped that comes
+   next.
+ - ScheduleHaloHUDRebuild(DelayMs, Reason) rebuilds the HUD on a later frame
+   rather than in the callback that changed the layout. LayoutPlayers updates the
+   LocalPlayer rectangles during the viewport draw, so calling EnableSplitscreen
+   in the same callback makes the HUD cache the previous geometry.
+ - Console commands now log whether they dispatched and by which route.
+   Previously the viewport-hold release - the fix that stops player 2's half
+   sitting on a frozen loading overlay - produced no log line at all, so a
+   silently dropped command and a working one looked identical. Note this reports
+   dispatch, not effect: a cvar that does not exist dispatches just as happily.
+
+
+ENGINE NOTES, so the next person does not lose the same time
+
+ - A UE4SS TArray reports its length through # and GetArrayNum but does NOT
+   support Lua indexing. Layouts[i] silently yields nothing, which is why the
+   HUD diagnostic first reported "PlayerHaloUILayouts count: 2" and then
+   "invalid/unreadable entry" for both. ForEach is the only way in.
+ - UUserInterfaceSettings exists ONLY as a class default object, so a helper that
+   skips names containing Default__ can never find it. Fetch the CDO by path with
+   StaticFindObject("/Script/Engine.Default__UserInterfaceSettings").
+ - ULocalPlayer::Origin and ::Size are absent from UE4SS's member offset table on
+   this build. Per-player viewport rectangles cannot be read back directly; the
+   table exposes only ControllerId (0xE0), AspectRatioAxisConstraint (0xB8),
+   ViewportClient (0x78) and PlatformUserId (0x100).
+ - Several properties surface as opaque TrivialObject wrappers that neither
+   convert to a Lua value nor expose methods: UGameViewportClient's
+   ActiveSplitscreenType and bDisableSplitScreenOverride read that way, and
+   SplitscreenInfo is listed at offset 0x58 but its length reads as nil.
+   PlayerCameraManager is the same - readable as a property, but SetFOV is not
+   callable ("attempt to call a TrivialObject value"), which is why no FOV
+   override ships here.
+
+
+XBOX APP / GAME PASS - tried, does not work
+
+ - All four AOB signatures matched the Game Pass executable UNCHANGED, which was
+   not a given since they were derived from the Steam build. Verified on package
+   1.111.2544.0 with UE4SS Git SHA c838a8ac: clean scan, zero "unable to find
+   AOB" errors.
+ - The mod loaded, player 2 was created with its own possessed pawn, its own
+   ViewTarget and a distinct ControllerId in a real mission
+   (/Game/Levels/Halo1/Solo/A15), the viewport-hold cvar dispatched, and
+   HaloUI EnableSplitscreen returned true.
+ - And player 2's viewport still rendered black - in stacked AND in side-by-side.
+   Since possession, camera, HUD, input routing and the hold release all check
+   out, the viewport rectangle is what is left, and it could not be read back
+   because of the missing Origin/Size offsets above.
+ - The same script on Steam works. Treat Game Pass as unsupported.
+ - Its install path also differs: the binaries folder is Meteorite\Binaries\
+   WinGDK, not Win64, and the executable is HaloCampaignEvolved.exe with no
+   spaces. Following the Steam paths literally creates a Win64 folder nothing
+   reads, producing no UE4SS.log at all - which looks like an injection failure
+   but is just the wrong directory.
+
+
+CORRECTIONS to claims made during development
+
+ - The layout setting is LIVE, not deferred. LayoutPlayers re-reads
+   TwoPlayerSplitscreenLayout and rewrites every player's rectangle on every
+   frame from inside Draw(), so Ctrl+O reflows a running split immediately. An
+   earlier revision documented the opposite and told users it only applied on the
+   next player add.
+ - Side-by-side is NOT broken on this game. That conclusion was drawn from Game
+   Pass testing alone, where player 2 renders black in BOTH orientations - so the
+   store was the variable, not the layout. On Steam side-by-side works.
+ - SplitscreenInfo is not simply "unreachable because it has no UPROPERTY".
+   UE4SS's own member-offset dump lists it at 0x58. It is reachable and still
+   unusable, which is a different thing.
+
+
+UNRESOLVED
+
+ - The HudScale value shipped here (0.75) is a guess at which cycle position
+   looked right, not a confirmed reading. Press Ctrl+K once, wait about a second
+   for the 100ms rebuild to land, judge it, and repeat; then take the number from
+   the "HUD scale -> X.XXX" log line and set local HudScale to it.
+ - If no single scale both places and sizes the HUD acceptably, the next step is
+   per-element rather than global: Ctrl+P now enumerates the layout widgets by
+   name, so the reticle and motion tracker can be scaled separately from the
+   rest.
+ - Player 2 is still shown under the Steam account name, subtitles still draw
+   across both halves, 3 or more players still does not work, and menus are still
+   driven by player 1. None of that changed.
+
+v1.0.2
+------
+Compatibility fix for the 2607-CU3 game update, which broke the mod outright.
+If you updated the game and UE4SS stopped attaching, this is the fix. The
+script itself is unchanged apart from its version comment.
+
+ - Rebuilt the GUObjectHashTables AOB signature. The CU3 update relaid out the
+   executable, and the old signature identified its target by two hardcoded
+   rip-relative offsets, which moved. UE4SS then found every other symbol,
+   failed on this one alone, and retried the scan ~400 times until it timed
+   out - so no Lua mod ever started and the game launched with no mod at all.
+ - The replacement does not hardcode any address. The function it looks for is
+   a stock compiler-generated accessor with 195 byte-identical twins in the
+   executable, so it cannot be pinned down directly; instead the signature
+   matches one of its callers - which is unique once every address is
+   wildcarded - and reads the call target back out at runtime. This should now
+   survive future game patches rather than breaking on each one.
+ - Verified to resolve to the correct address on both 2606-CU2 and 2607-CU3.
+
+Only UE4SS_Signatures\GUObjectHashTables.lua changed. The other three
+signatures and UE4SS-settings.ini were re-checked against the new executable
+and still match, so they are shipped unchanged.
+
+v1.0.1
+------
+Documentation only. No script or config changes - the mod itself is byte for
+byte identical to v1.0.0, so there is no need to reinstall if it is working.
+
+ - Corrected the explanation of why player 2 must join before the mission
+   loads. Earlier releases blamed separate Solo and Coop level variants. The
+   game has no Coop level variants; every campaign level is under
+   /Game/Levels/Halo1/<mission>/Solo/, including working co-op sessions. The
+   rule itself is unchanged and still required - only the stated cause was
+   wrong, and the real cause is not established.
+ - 3 or more players documented as not working. They are created and
+   possessed correctly and the engine lays out a 3-way split, but the mission
+   never starts. 2 players is the supported configuration.
+ - Xbox app / Game Pass version documented as untested rather than
+   incompatible; that claim was never verified either way.
+ - Pirated copies stated as unsupported.
+ - Steam Deck instructions corrected: the on-screen keyboard has no Ctrl key,
+   so the hotkey has to be mapped to a controller button instead.
+ - Credit added for Claude (Anthropic) via Claude Code.
+
+v1.0.0
+------
+Initial release.
+
+ - Adds a local player on Ctrl+Y, split-screen co-op campaign.
+ - Releases the new player's Meteorite viewport hold, so their half of the
+   screen renders instead of sitting on a frozen loading overlay.
+ - Builds the new player's HUD through HaloUIManagerSubsystem::EnableSplitscreen,
+   which the engine's own CreatePlayer path bypasses.
+ - Ships the UE4SS settings and AOB signature overrides required for this
+   game's custom UE 5.5.4 engine fork; UE4SS does not attach without them.
+ - Self-enabling mod folder (enabled.txt), so mods.txt does not need editing
+   and other UE4SS mods are left alone.
+
+Tested against game build 5.5.4-1097863+++Meteorite+Rel-i343-Meteorite-2606-CU2.
